@@ -15,6 +15,7 @@ import com.aireview.mapper.ConversationMemberMapper;
 import com.aireview.mapper.ConversationMessageMapper;
 import com.aireview.mapper.UserMapper;
 import com.aireview.service.DirectMessageService;
+import com.aireview.service.ImRedisCache;
 import com.aireview.service.MessageStreamService;
 import com.aireview.util.UserContext;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -38,24 +39,32 @@ public class DirectMessageServiceImpl implements DirectMessageService {
     private final ConversationMessageMapper messageMapper;
     private final UserMapper userMapper;
     private final MessageStreamService messageStreamService;
+    private final ImRedisCache cache;
 
     public DirectMessageServiceImpl(ConversationMapper conversationMapper,
         ConversationMemberMapper memberMapper, ConversationMessageMapper messageMapper,
-        UserMapper userMapper, MessageStreamService messageStreamService) {
+        UserMapper userMapper, MessageStreamService messageStreamService, ImRedisCache cache) {
         this.conversationMapper = conversationMapper;
         this.memberMapper = memberMapper;
         this.messageMapper = messageMapper;
         this.userMapper = userMapper;
         this.messageStreamService = messageStreamService;
+        this.cache = cache;
     }
 
     @Override
     public List<ConversationVO> list() {
         Long userId = UserContext.require();
+        List<ConversationVO> cached = cache.getConversations(userId);
+        if (cached != null) {
+            return cached;
+        }
         List<ConversationMember> memberships = memberMapper.selectList(
             Wrappers.<ConversationMember>lambdaQuery().eq(ConversationMember::getUserId, userId));
         if (memberships.isEmpty()) {
-            return List.of();
+            List<ConversationVO> empty = List.of();
+            cache.putConversations(userId, empty);
+            return empty;
         }
         List<Long> conversationIds = memberships.stream()
             .map(ConversationMember::getConversationId).distinct().toList();
@@ -88,6 +97,7 @@ public class DirectMessageServiceImpl implements DirectMessageService {
         }
         result.sort(Comparator.comparing(ConversationVO::updatedAt,
             Comparator.nullsLast(Comparator.reverseOrder())));
+        cache.putConversations(userId, result);
         return result;
     }
 
@@ -117,7 +127,10 @@ public class DirectMessageServiceImpl implements DirectMessageService {
             insertMember(conversation.getId(), peerId);
             conversation = conversationMapper.selectById(conversation.getId());
         }
-        return new ConversationVO(conversation.getId(), toBrief(peer), "", 0, conversation.getUpdatedAt());
+        ConversationVO vo = new ConversationVO(conversation.getId(), toBrief(peer), "", 0,
+            conversation.getUpdatedAt());
+        cache.evictConversations(userId, peerId);
+        return vo;
     }
 
     @Override
@@ -125,18 +138,24 @@ public class DirectMessageServiceImpl implements DirectMessageService {
     public List<MessageVO> messages(Long conversationId) {
         Long userId = UserContext.require();
         ConversationMember membership = requireMember(conversationId, userId);
-        List<ConversationMessage> messages = messageMapper.selectList(
-            Wrappers.<ConversationMessage>lambdaQuery()
-                .eq(ConversationMessage::getConversationId, conversationId)
-                .orderByAsc(ConversationMessage::getId));
-        if (!messages.isEmpty()) {
-            Long latestId = messages.get(messages.size() - 1).getId();
+        List<MessageVO> result = cache.getMessages(conversationId);
+        if (result == null) {
+            List<ConversationMessage> messages = messageMapper.selectList(
+                Wrappers.<ConversationMessage>lambdaQuery()
+                    .eq(ConversationMessage::getConversationId, conversationId)
+                    .orderByAsc(ConversationMessage::getId));
+            result = messages.stream().map(DirectMessageServiceImpl::toMessageVO).toList();
+            cache.putMessages(conversationId, result);
+        }
+        if (!result.isEmpty()) {
+            Long latestId = result.get(result.size() - 1).id();
             if (membership.getLastReadMessageId() == null || membership.getLastReadMessageId() < latestId) {
                 membership.setLastReadMessageId(latestId);
                 memberMapper.updateById(membership);
+                cache.evictConversations(userId);
             }
         }
-        return messages.stream().map(DirectMessageServiceImpl::toMessageVO).toList();
+        return result;
     }
 
     @Override
@@ -164,6 +183,10 @@ public class DirectMessageServiceImpl implements DirectMessageService {
             messageStreamService.publishToUser(recipientId,
                 new MessageEvent("new_message", conversationId, vo));
         }
+        cache.appendMessage(conversationId, vo);
+        List<Long> affectedUsers = new ArrayList<>(recipientIds);
+        affectedUsers.add(userId);
+        cache.evictConversations(affectedUsers.toArray(Long[]::new));
         return vo;
     }
 

@@ -3,14 +3,18 @@ package com.aireview.service.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.aireview.common.BusinessException;
 import com.aireview.dto.ConversationVO;
+import com.aireview.dto.MessageVO;
 import com.aireview.entity.Conversation;
 import com.aireview.entity.ConversationMember;
 import com.aireview.entity.ConversationMessage;
@@ -19,6 +23,7 @@ import com.aireview.mapper.ConversationMapper;
 import com.aireview.mapper.ConversationMemberMapper;
 import com.aireview.mapper.ConversationMessageMapper;
 import com.aireview.mapper.UserMapper;
+import com.aireview.service.ImRedisCache;
 import com.aireview.service.MessageStreamService;
 import com.aireview.util.UserContext;
 import java.time.LocalDateTime;
@@ -38,6 +43,7 @@ class DirectMessageServiceImplTest {
     @Mock private ConversationMessageMapper messageMapper;
     @Mock private UserMapper userMapper;
     @Mock private MessageStreamService messageStreamService;
+    @Mock private ImRedisCache cache;
 
     private DirectMessageServiceImpl service;
 
@@ -45,7 +51,9 @@ class DirectMessageServiceImplTest {
     void setUp() {
         UserContext.set(1L);
         service = new DirectMessageServiceImpl(conversationMapper, memberMapper, messageMapper,
-            userMapper, messageStreamService);
+            userMapper, messageStreamService, cache);
+        lenient().when(cache.getConversations(anyLong())).thenReturn(null);
+        lenient().when(cache.getMessages(anyLong())).thenReturn(null);
     }
 
     @AfterEach
@@ -126,6 +134,41 @@ class DirectMessageServiceImplTest {
         assertThat(result.get(0).unreadCount()).isEqualTo(3L);
         assertThat(result.get(0).latestMessage()).isEqualTo("你好");
         assertThat(result.get(0).peer().displayName()).isEqualTo("bob");
+    }
+
+    @Test
+    void listHitsCacheWithoutQueryingMysql() {
+        when(cache.getConversations(1L)).thenReturn(List.of());
+
+        List<ConversationVO> result = service.list();
+
+        assertThat(result).isEmpty();
+        verifyNoInteractions(memberMapper, conversationMapper, messageMapper, userMapper);
+    }
+
+    @Test
+    void messagesHitsCacheWithoutQueryingMysql() {
+        when(memberMapper.selectOne(any())).thenReturn(member(1L, 1L, 10L));
+        when(cache.getMessages(1L)).thenReturn(List.of(
+            new MessageVO(10L, 1L, 2L, "你好", LocalDateTime.now())));
+
+        List<MessageVO> result = service.messages(1L);
+
+        assertThat(result).hasSize(1);
+        verify(messageMapper, never()).selectList(any());
+    }
+
+    @Test
+    void sendUpdatesCacheAndEvictsConversationLists() {
+        when(memberMapper.selectOne(any())).thenReturn(member(1L, 1L, 0L));
+        when(messageMapper.selectById(any())).thenReturn(message(10L, 1L, 1L, "你好"));
+        when(memberMapper.selectList(any())).thenReturn(List.of(
+            member(1L, 1L, 0L), member(1L, 2L, 0L)));
+
+        service.send(1L, "你好");
+
+        verify(cache).appendMessage(eq(1L), any());
+        verify(cache).evictConversations(2L, 1L);
     }
 
     private static User user(Long id, String username) {
